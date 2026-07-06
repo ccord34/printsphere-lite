@@ -6,6 +6,8 @@
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include <ESP8266WiFi.h>
+#include <user_interface.h>
+#include <wpa2_enterprise.h>
 #include <WiFiClientSecureBearSSL.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
@@ -92,6 +94,9 @@ struct PrinterState {
 struct StoredConfig {
   String wifiSsid = WIFI_SSID;
   String wifiPassword = WIFI_PASSWORD;
+  String wifiAuthMode = "normal";
+  String wifiIdentity = "";
+  String wifiUsername = "";
   String region = "cn";
   String mqttHost = "cn.mqtt.bambulab.com";
   String mqttUsername = "";
@@ -369,7 +374,28 @@ void wifiConnect() {
   }
   WiFi.mode(WIFI_STA);
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  WiFi.begin(stored.wifiSsid.c_str(), stored.wifiPassword.c_str());
+
+  bool useEnterprise = stored.wifiAuthMode.equalsIgnoreCase("peap");
+  if (useEnterprise) {
+    Serial.println("Using WPA2-Enterprise PEAP auth");
+    WiFi.disconnect(true);
+    delay(100);
+    wifi_station_set_wpa2_enterprise_auth(1);
+    wifi_station_set_enterprise_disable_time_check(true);
+    if (stored.wifiIdentity.length()) {
+      wifi_station_set_enterprise_identity((uint8_t*)stored.wifiIdentity.c_str(), stored.wifiIdentity.length());
+    }
+    if (stored.wifiUsername.length()) {
+      wifi_station_set_enterprise_username((uint8_t*)stored.wifiUsername.c_str(), stored.wifiUsername.length());
+    }
+    if (stored.wifiPassword.length()) {
+      wifi_station_set_enterprise_password((uint8_t*)stored.wifiPassword.c_str(), stored.wifiPassword.length());
+    }
+    WiFi.begin(stored.wifiSsid.c_str());  // WPA2-Enterprise: SSID only, no password
+  } else {
+    WiFi.begin(stored.wifiSsid.c_str(), stored.wifiPassword.c_str());
+  }
+
   for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; ++i) delay(500);
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("WiFi connected, IP=");
@@ -392,6 +418,9 @@ bool saveStoredConfig() {
   JsonDocument doc;
   doc["wifi_ssid"] = stored.wifiSsid;
   doc["wifi_password"] = stored.wifiPassword;
+  doc["wifi_auth_mode"] = stored.wifiAuthMode;
+  doc["wifi_identity"] = stored.wifiIdentity;
+  doc["wifi_username"] = stored.wifiUsername;
   doc["region"] = stored.region;
   doc["mqtt_host"] = stored.mqttHost;
   doc["mqtt_username"] = stored.mqttUsername;
@@ -475,6 +504,15 @@ void loadStoredConfig() {
   if (err) return;
   stored.wifiSsid = doc["wifi_ssid"] | stored.wifiSsid;
   stored.wifiPassword = doc["wifi_password"] | stored.wifiPassword;
+  String authMode = doc["wifi_auth_mode"] | "";
+  authMode.toLowerCase();
+  if (authMode == "peap") {
+    stored.wifiAuthMode = "peap";
+  } else if (authMode == "normal") {
+    stored.wifiAuthMode = "normal";
+  }
+  stored.wifiIdentity = doc["wifi_identity"] | stored.wifiIdentity;
+  stored.wifiUsername = doc["wifi_username"] | stored.wifiUsername;
   stored.region = doc["region"] | stored.region;
   stored.mqttHost = doc["mqtt_host"] | stored.mqttHost;
   stored.mqttUsername = doc["mqtt_username"] | "";
@@ -689,6 +727,9 @@ String applyConfigBody(const String& body, int& statusCode) {
   const char* region = doc["region"] | "";
   const char* wifiSsid = doc["wifi_ssid"] | "";
   const char* wifiPassword = doc["wifi_password"] | "";
+  const char* wifiAuthMode = doc["wifi_auth_mode"] | "";
+  const char* wifiIdentity = doc["wifi_identity"] | "";
+  const char* wifiUsername = doc["wifi_username"] | "";
   const char* mqttHost = doc["mqtt_host"] | "";
   const char* mqttUsername = doc["mqtt_username"] | "";
   const char* token = doc["token"] | doc["access_token"] | "";
@@ -719,6 +760,24 @@ String applyConfigBody(const String& body, int& statusCode) {
   }
   if (wifiPassword[0] && stored.wifiPassword != wifiPassword) {
     stored.wifiPassword = wifiPassword;
+    wifiChanged = true;
+  }
+  if (wifiAuthMode[0]) {
+    String nextMode = wifiAuthMode;
+    nextMode.toLowerCase();
+    if (nextMode == "peap") {
+      stored.wifiAuthMode = "peap";
+    } else {
+      stored.wifiAuthMode = "normal";
+    }
+    wifiChanged = true;
+  }
+  if (wifiIdentity[0] && stored.wifiIdentity != wifiIdentity) {
+    stored.wifiIdentity = wifiIdentity;
+    wifiChanged = true;
+  }
+  if (wifiUsername[0] && stored.wifiUsername != wifiUsername) {
+    stored.wifiUsername = wifiUsername;
     wifiChanged = true;
   }
   if (region[0]) stored.region = region;

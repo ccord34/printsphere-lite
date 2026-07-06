@@ -329,12 +329,12 @@ const HISTORY_FILE = path.join(DATA_DIR, "device-history.jsonl");
 const SERVER_STATE_FILE = path.join(DATA_DIR, "server-state.json");
 
 const DEFAULT_CONFIG = {
-  wifi: { ssid: "", password: "" },
+  wifi: { ssid: "", password: "", auth_mode: "normal", identity: "", username: "" },
   cloud: { region: "cn", account: "", access_token: "", mqtt_username: "", token_expires_at: 0 },
   printer: { serial: "", access_code: "", display_name: "", model: "" },
   display: { brightness: 100, layout: "classic", alias: "", alias_bitmap_hex: "", alias_bitmap_w: 0, alias_bitmap_h: 0 },
   esp: { host: "", port: 8081, serial_port: "COM7", wifi_status: "unknown", last_ip: "", last_checked_at: 0, last_error: "" },
-  defaults: { wifi: { ssid: "", password: "" } },
+  defaults: { wifi: { ssid: "", password: "", auth_mode: "normal", identity: "", username: "" } },
   active_esp_id: "default",
   esp_devices: {}
 };
@@ -370,6 +370,18 @@ function normalizeLayout(value) {
 
 function normalizeAlias(value) {
   return String(value || "").trim().slice(0, 16);
+}
+
+function isWifiConfigReadyForMode(wifi) {
+  const info = wifi || {};
+  const ssid = String(info.ssid || "").trim();
+  if (!ssid) return false;
+  const auth = String(info.auth_mode || info.mode || "normal").toLowerCase();
+  const usePeap = auth === "peap" || Boolean(String(info.identity || "").trim() || String(info.username || "").trim());
+  if (usePeap) {
+    return Boolean(String(info.password || "").trim() && String(info.username || "").trim() && String(info.identity || "").trim());
+  }
+  return Boolean(String(info.password || "").trim());
 }
 
 async function renderAliasBitmap(alias) {
@@ -673,7 +685,7 @@ function publicConfig() {
       printer_selected: Boolean(cfg.printer.serial),
       ready_to_select_printer: Boolean(cfg.cloud.access_token && wifiSaved && espReady)
     },
-    wifi: { ssid: cfg.wifi.ssid, password_saved: Boolean(cfg.wifi.password) },
+    wifi: { ssid: cfg.wifi.ssid, password_saved: Boolean(cfg.wifi.password), auth_mode: String(cfg.wifi.auth_mode || cfg.wifi.mode || "normal").toLowerCase() === "peap" ? "peap" : "normal", identity: cfg.wifi.identity || "", username: cfg.wifi.username || "" },
     printer: cfg.printer,
     display: cfg.display,
     esp: cfg.esp,
@@ -1629,6 +1641,9 @@ async function pushConfigToEsp(config, options = {}) {
   const payload = {
     wifi_ssid: cfg.wifi.ssid,
     wifi_password: cfg.wifi.password,
+    wifi_auth_mode: String(cfg.wifi.auth_mode || cfg.wifi.mode || "normal").toLowerCase() === "peap" ? "peap" : "normal",
+    wifi_identity: cfg.wifi.identity || "",
+    wifi_username: cfg.wifi.username || "",
     region: cfg.cloud.region,
     mqtt_host: mqttHost(cfg.cloud.region),
     mqtt_username: username,
@@ -1670,6 +1685,9 @@ async function pushWifiToEsp(options = {}) {
   const payload = {
     wifi_ssid: cfg.wifi.ssid,
     wifi_password: cfg.wifi.password,
+    wifi_auth_mode: String(cfg.wifi.auth_mode || cfg.wifi.mode || "normal").toLowerCase() === "peap" ? "peap" : "normal",
+    wifi_identity: cfg.wifi.identity || "",
+    wifi_username: cfg.wifi.username || "",
     brightness: normalizeBrightness(cfg.display.brightness)
   };
   const serialResult = await pushConfigToSerial(cfg.esp.serial_port, payload);
@@ -1757,7 +1775,7 @@ pre{white-space:pre-wrap;background:#101820;color:#d9e2ec;border-radius:8px;padd
 <div class="block"><p class="block-title">WiFi</p>
 <label>选择附近 WiFi</label><div class="fieldrow"><select id="wifiList" onchange="chooseWifi()"><option value="">正在扫描附近 WiFi...</option></select><button class="secondary" onclick="scanWifi(true)">重新扫描</button></div>
 <p id="wifiScanLine" class="muted hint">插着 USB 可通过 ESP 串口扫描附近 WiFi；扫描失败时也可以手动输入。</p>
-<div class="formgrid"><div><label>WiFi 名称</label><input id="wifiSsid" placeholder="2.4G WiFi SSID"></div><div><label>WiFi 密码</label><input id="wifiPassword" type="password" placeholder="留空则不修改已保存密码"></div></div></div>
+<div class="formgrid"><div><label>WiFi 名称</label><input id="wifiSsid" placeholder="2.4G WiFi SSID" oninput="wifiSsidDirty=true"></div><div><label>WiFi 认证方式</label><select id="wifiAuthMode" onchange="togglePeapFields()"><option value="normal">普通 WiFi</option><option value="peap">PEAP</option></select></div><div><label>WiFi / PEAP 密码</label><input id="wifiPassword" type="password" placeholder="留空则不修改已保存密码"></div><div id="peapIdentityWrap"><label>PEAP 身份</label><input id="wifiIdentity" placeholder="例如 user@university.edu" oninput="wifiIdentityDirty=true"></div><div id="peapUsernameWrap"><label>PEAP 用户名</label><input id="wifiUsername" placeholder="例如账号名" oninput="wifiUsernameDirty=true"></div></div></div>
 <div class="block"><p class="block-title">设备</p>
 <div class="formgrid"><div><label>串口</label><input id="serialPort" placeholder="COM7"></div><div><label>检测到的串口</label><select id="serialList" onchange="chooseSerial()"><option value="">请先刷新串口</option></select></div></div>
 <div class="actions secondary-actions"><button class="secondary" onclick="loadPorts(true)">重新检测 ESP</button><button class="secondary" onclick="readEspDevice()">读取当前串口</button></div></div>
@@ -1777,20 +1795,25 @@ const $=id=>document.getElementById(id);
 let multiEspBlocked=false;
 let operationBusy=false;
 let autoDetectBusy=false;
+let wifiAuthModeDirty=false;
+let wifiSsidDirty=false;
+let wifiIdentityDirty=false;
+let wifiUsernameDirty=false;
 function log(x){$("log").textContent=(typeof x==="string"?x:JSON.stringify(x,null,2));}
 async function api(path,opt={}){const r=await fetch(path,{headers:{"content-type":"application/json"},...opt});const t=await r.text();let j;try{j=JSON.parse(t)}catch{j={text:t}};if(!r.ok)throw j;return j}
 function setBusy(ids,busy){operationBusy=busy;ids.forEach(id=>{const el=$(id);if(el)el.disabled=busy;});}
 function setActionState(c){const espReady=!!(c&&c.steps&&c.steps.esp_ready)&&!multiEspBlocked;const canPush=!!(c&&c.steps&&c.steps.ready_to_select_printer&&c.steps.printer_selected)&&!multiEspBlocked;if($("configureWifiBtn"))$("configureWifiBtn").disabled=!espReady;if($("brightnessBtn"))$("brightnessBtn").disabled=!espReady;if($("saveSettingsBtn"))$("saveSettingsBtn").disabled=multiEspBlocked;if($("pushConfigBtn"))$("pushConfigBtn").disabled=!canPush;}
 function setIdleValue(id,value){const el=$(id);if(!el)return;if(document.activeElement===el)return;if((value===undefined||value===null||value==="")&&el.value)return;el.value=value||"";}
+function togglePeapFields(){wifiAuthModeDirty=true;const mode=String($("wifiAuthMode").value||"normal").toLowerCase();const show=mode==="peap";const identityWrap=$("peapIdentityWrap");const usernameWrap=$("peapUsernameWrap");if(identityWrap)identityWrap.style.display=show?"":"none";if(usernameWrap)usernameWrap.style.display=show?"":"none";}
 function syncBrightnessValue(value){let n=Math.round(Number(value));if(!Number.isFinite(n))n=100;if(n<0)n=0;if(n>100)n=100;if($("brightness"))$("brightness").value=String(n);if($("brightnessValue"))$("brightnessValue").value=String(n);}
 function setStep(id,done,active){const el=$(id);if(!el)return;el.className="step"+(done?" done":"")+(active?" active":"");}
 function wifiStatusText(c){if(c.esp.wifi_status==="configured")return "WiFi 已配置"+(c.esp.last_ip?"，ESP IP："+c.esp.last_ip:"");if(c.esp.wifi_status==="ap_only")return "ESP 已响应，但还没有连上 WiFi";if(c.esp.last_error)return "WiFi 状态未确认："+c.esp.last_error;return "WiFi 状态未检测";}
 function updateSteps(c){setStep("stepCloud",c.steps.cloud_ready,!c.steps.cloud_ready);setStep("stepWifi",c.steps.esp_wifi_configured,c.steps.cloud_ready&&!c.steps.esp_wifi_configured);setStep("stepPrinter",c.steps.printer_selected,c.steps.cloud_ready&&c.steps.esp_ready&&c.steps.wifi_saved&&!c.steps.printer_selected);const btn=$("loadDevicesBtn");if(btn)btn.disabled=!c.steps.cloud_ready;}
 function renderEspProfiles(c){const list=$("espProfileList");if(!list)return;const profiles=c.esp_profiles||[];list.innerHTML=(profiles.length?profiles:[{id:"",label:"暂无设备档案"}]).map(p=>"<option value='"+esc(p.id)+"'"+(p.id===c.active_esp_id?" selected":"")+">"+esc(p.label||p.id)+"</option>").join("");$("activeEspLine").textContent="："+(c.active_esp_label||c.active_esp_id||"未读取")+"（当前串口 "+(c.esp.serial_port||"--")+"）";}
-async function refresh(){const c=await api("/api/config");if(document.activeElement!==$("region"))$("region").value=c.cloud.region;setIdleValue("account",c.cloud.account);if(![$("wifiSsid"),$("wifiPassword"),$("wifiList")].includes(document.activeElement))setIdleValue("wifiSsid",c.wifi.ssid);$("wifiPassword").placeholder=c.wifi.password_saved?"已保存，留空则不修改":"WiFi 密码";setIdleValue("espHost",c.esp.host||c.esp.last_ip);if(document.activeElement!==$("espPort"))$("espPort").value=c.esp.port||8081;if(![$("brightness"),$("brightnessValue")].includes(document.activeElement))syncBrightnessValue(c.display&&c.display.brightness!==undefined?c.display.brightness:100);if(document.activeElement!==$("layout"))$("layout").value=(c.display&&c.display.layout)||"classic";setIdleValue("alias","");if(![$("serialPort"),$("serialList")].includes(document.activeElement))$("serialPort").value=c.esp.serial_port||"COM7";renderEspProfiles(c);updateSteps(c);setActionState(c);$("statusLine").innerHTML="当前 ESP："+(c.active_esp_label||c.active_esp_id||"--")+"　打印机："+(c.printer.display_name||c.printer.serial||"未选择")+"　云账号："+(c.cloud.logged_in?"已登录":"未登录")+"　MQTT 用户名："+(c.cloud.mqtt_username||"--");$("brightnessLine").textContent="布局："+(((c.display&&c.display.layout)==="dashboard")?"信息面板":"经典")+"　亮度："+(c.display&&c.display.brightness!==undefined?c.display.brightness:100)+"%";$("espLine").textContent="当前写入方式：USB 串口优先，HTTP 兜底（"+($("serialPort").value||"--")+"）";$("wifiLine").className=c.esp.wifi_status==="configured"?"ok":(c.esp.wifi_status==="ap_only"?"warn":"muted");$("wifiLine").textContent=wifiStatusText(c);log(c)}
+async function refresh(){const c=await api("/api/config");if(document.activeElement!==$("region"))$("region").value=c.cloud.region;setIdleValue("account",c.cloud.account);if(!wifiSsidDirty&&![$("wifiSsid"),$("wifiPassword"),$("wifiList")].includes(document.activeElement))setIdleValue("wifiSsid",c.wifi.ssid);if(!wifiAuthModeDirty&&document.activeElement!==$("wifiAuthMode"))$("wifiAuthMode").value=((c.wifi.auth_mode||"normal").toLowerCase()==="peap"?"peap":"normal");if(!wifiIdentityDirty&&document.activeElement!==$("wifiIdentity"))setIdleValue("wifiIdentity",c.wifi.identity||"");if(!wifiUsernameDirty&&document.activeElement!==$("wifiUsername"))setIdleValue("wifiUsername",c.wifi.username||"");$("wifiPassword").placeholder=c.wifi.password_saved?"已保存，留空则不修改":"WiFi / PEAP 密码";togglePeapFields();setIdleValue("espHost",c.esp.host||c.esp.last_ip);if(document.activeElement!==$("espPort"))$("espPort").value=c.esp.port||8081;if(![$("brightness"),$("brightnessValue")].includes(document.activeElement))syncBrightnessValue(c.display&&c.display.brightness!==undefined?c.display.brightness:100);if(document.activeElement!==$("layout"))$("layout").value=(c.display&&c.display.layout)||"classic";setIdleValue("alias","");if(![$("serialPort"),$("serialList")].includes(document.activeElement))$("serialPort").value=c.esp.serial_port||"COM7";renderEspProfiles(c);updateSteps(c);setActionState(c);$("statusLine").innerHTML="当前 ESP："+(c.active_esp_label||c.active_esp_id||"--")+"　打印机："+(c.printer.display_name||c.printer.serial||"未选择")+"　云账号："+(c.cloud.logged_in?"已登录":"未登录")+"　MQTT 用户名："+(c.cloud.mqtt_username||"--");$("brightnessLine").textContent="布局："+(((c.display&&c.display.layout)==="dashboard")?"信息面板":"经典")+"　亮度："+(c.display&&c.display.brightness!==undefined?c.display.brightness:100)+"%";$("espLine").textContent="当前写入方式：USB 串口优先，HTTP 兜底（"+($("serialPort").value||"--")+"）";$("wifiLine").className=c.esp.wifi_status==="configured"?"ok":(c.esp.wifi_status==="ap_only"?"warn":"muted");$("wifiLine").textContent=wifiStatusText(c);log(c)}
 async function sendCode(){try{log(await api("/api/cloud/send-code",{method:"POST",body:JSON.stringify({region:$("region").value,account:$("account").value})}))}catch(e){log(e)}}
 async function login(){try{log(await api("/api/cloud/login",{method:"POST",body:JSON.stringify({region:$("region").value,account:$("account").value,code:$("code").value})}));await loadDevices()}catch(e){log(e)}}
-async function saveEsp(configureWifi){const busy=["saveSettingsBtn","configureWifiBtn","detectWifiBtn","pushConfigBtn","brightnessBtn"];const line=$("wifiLine");try{setBusy(busy,true);if(line){line.className="muted";line.textContent=configureWifi?"正在写入 ESP WiFi，随后会检测 ESP 是否连上 WiFi...":"正在保存写入设置...";}const body={wifi_ssid:$("wifiSsid").value,wifi_password:$("wifiPassword").value,brightness:Number($("brightness").value||100),layout:$("layout").value,alias:$("alias").value,host:$("espHost").value,port:Number($("espPort").value||8081),serial_port:$("serialPort").value||"COM7",configure_wifi:Boolean(configureWifi)};log(configureWifi?"正在写入 ESP WiFi，并检测连接状态...":"正在保存写入设置...");const d=await api("/api/esp",{method:"POST",body:JSON.stringify(body)});log(d);$("wifiPassword").value="";await refresh();if(configureWifi&&line){line.className=d.ok&&(d.detection&&d.detection.ok)?"ok":(d.ok?"warn":"bad");line.textContent=d.message||"ESP WiFi 配置流程已完成，请查看下方日志。";}}catch(e){if(line){line.className="bad";line.textContent=(e&&e.error)||"保存或配置 ESP WiFi 失败。";}log(e)}finally{setBusy(busy,false);try{setActionState(await api("/api/config"))}catch{}}}
+async function saveEsp(configureWifi){const busy=["saveSettingsBtn","configureWifiBtn","detectWifiBtn","pushConfigBtn","brightnessBtn"];const line=$("wifiLine");try{setBusy(busy,true);if(line){line.className="muted";line.textContent=configureWifi?"正在写入 ESP WiFi，随后会检测 ESP 是否连上 WiFi...":"正在保存写入设置...";}const body={wifi_ssid:$("wifiSsid").value,wifi_password:$("wifiPassword").value,wifi_auth_mode:$("wifiAuthMode").value||"normal",wifi_identity:$("wifiIdentity").value||"",wifi_username:$("wifiUsername").value||"",brightness:Number($("brightness").value||100),layout:$("layout").value,alias:$("alias").value,host:$("espHost").value,port:Number($("espPort").value||8081),serial_port:$("serialPort").value||"COM7",configure_wifi:Boolean(configureWifi)};log(configureWifi?"正在写入 ESP WiFi，并检测连接状态...":"正在保存写入设置...");const d=await api("/api/esp",{method:"POST",body:JSON.stringify(body)});log(d);$("wifiPassword").value="";wifiAuthModeDirty=false;wifiSsidDirty=false;wifiIdentityDirty=false;wifiUsernameDirty=false;await refresh();if(configureWifi&&line){line.className=d.ok&&(d.detection&&d.detection.ok)?"ok":(d.ok?"warn":"bad");line.textContent=d.message||"ESP WiFi 配置流程已完成，请查看下方日志。";}}catch(e){if(line){line.className="bad";line.textContent=(e&&e.error)||"保存或配置 ESP WiFi 失败。";}log(e)}finally{setBusy(busy,false);try{setActionState(await api("/api/config"))}catch{}}}
 async function applyBrightnessSetting(){const busy=["brightnessBtn","configureWifiBtn","pushConfigBtn"];const line=$("brightnessLine");try{setBusy(busy,true);if(line){line.className="muted";line.textContent="正在写入屏幕显示设置...";}const body={brightness:Number($("brightness").value||100),layout:$("layout").value,alias:$("alias").value,apply_brightness:true,host:$("espHost").value,port:Number($("espPort").value||8081),serial_port:$("serialPort").value||"COM7"};const d=await api("/api/esp",{method:"POST",body:JSON.stringify(body)});log(d);await refresh();if(line){line.className=d.ok?"ok":"bad";line.textContent=d.ok?"屏幕显示设置已写入当前 ESP。":"屏幕显示设置写入失败。";}}catch(e){if(line){line.className="bad";line.textContent=(e&&e.error)||"屏幕显示设置写入失败。";}log(e)}finally{setBusy(busy,false);try{setActionState(await api("/api/config"))}catch{}}}
 async function pushConfig(){try{log(await api("/api/esp/push-config",{method:"POST"}));await refresh()}catch(e){log(e)}}
 async function checkEsp(discover){const busy=["detectWifiBtn","configureWifiBtn"];const line=$("wifiLine");try{setBusy(busy,true);if(line){line.className="muted";line.textContent=discover?"正在检测 ESP WiFi：先试已知地址和 USB 串口，必要时搜索局域网...":"正在检测 ESP WiFi...";}log("正在检测 ESP WiFi...");const d=await api("/api/esp/status?discover="+(discover?"1":"0"));log(d);await refresh();if(line){line.className=d.ok?"ok":"warn";line.textContent=d.message||d.error||(d.ok?"ESP WiFi 已配置。":"ESP WiFi 状态未确认。");}}catch(e){if(line){line.className="bad";line.textContent=(e&&e.error)||"检测 ESP WiFi 失败。";}log(e)}finally{setBusy(busy,false);try{setActionState(await api("/api/config"))}catch{}}}
@@ -1801,7 +1824,7 @@ async function readEspDevice(){try{log("正在读取当前串口 ESP 身份...")
 function renderAutoDetect(d){const line=$("autoDetectLine");if(!line)return;const results=d&&d.results||[];multiEspBlocked=!!(d&&d.multiple_devices);if(!results.length){line.className="warn";line.textContent="没有检测到串口，请确认当前要配置的 ESP 已插入 USB。";return;}const ok=results.filter(x=>x.ok);const fail=results.filter(x=>!x.ok);if(multiEspBlocked){line.className="bad";line.textContent=d.message+" 已识别："+ok.map(x=>x.port+" "+(x.mac||x.active_esp_id)).join("；");return;}line.className=ok.length?"ok":"warn";line.textContent=d&&d.message?d.message:(ok.length?("已识别 "+ok.length+" 台 ESP："+ok.map(x=>x.port+" "+(x.mac||x.active_esp_id)).join("；")+(fail.length?"；未响应："+fail.map(x=>x.port).join("、"):"")):("没有串口返回 ESP 身份："+fail.map(x=>x.port).join("、")));}
 async function autoDetectEsp(showLog){if(autoDetectBusy||(!showLog&&operationBusy))return;autoDetectBusy=true;const line=$("autoDetectLine");try{if(line){line.className="muted";line.textContent="正在检测当前 ESP...";}const d=await api("/api/esp/auto-detect",{method:"POST"});renderAutoDetect(d);if(showLog)log(d);await refresh();api("/api/devices").then(x=>renderDevices(x.devices||[]));}catch(e){if(line){line.className="bad";line.textContent=(e&&e.error)||"自动检测 ESP 失败。";}if(showLog)log(e)}finally{autoDetectBusy=false}}
 function renderWifiNetworks(networks){const list=$("wifiList");if(!list)return;const current=String($("wifiSsid").value||"");const opts=['<option value="">请选择扫描到的 WiFi，或在下方手动输入</option>'];(networks||[]).forEach(n=>{const ssid=String(n.ssid||"");const label=ssid+(n.signal?("（"+n.signal+"%）"):"");opts.push("<option value='"+esc(ssid)+"'"+(ssid===current?" selected":"")+">"+esc(label)+"</option>")});list.innerHTML=opts.join("");}
-function chooseWifi(){const v=$("wifiList").value;if(v){$("wifiSsid").value=v;$("wifiPassword").focus();}}
+function chooseWifi(){const v=$("wifiList").value;if(v){wifiSsidDirty=true;$("wifiSsid").value=v;$("wifiPassword").focus();}}
 async function scanWifi(showLog){const line=$("wifiScanLine");if(line){line.className="muted";line.textContent="正在通过 USB 串口让 ESP 扫描附近 WiFi...";}try{const d=await api("/api/wifi/networks?serial_port="+encodeURIComponent($("serialPort").value||"COM7"));renderWifiNetworks(d.networks||[]);if(line){const ok=(d.networks||[]).length>0;line.className=ok?"ok":"warn";line.textContent=d.message||(ok?("已扫描到 "+d.networks.length+" 个 WiFi，可选择或手动输入。"):"未扫描到 WiFi，可手动输入。");}if(showLog)log(d)}catch(e){renderWifiNetworks([]);if(line){line.className="warn";line.textContent=(e&&e.error)||"扫描失败，可手动输入 WiFi 名称。";}if(showLog)log(e)}}
 async function loadPorts(detect){try{const d=await api("/api/serial/ports");const ports=d.ports||[];const items=d.items||ports;renderSerialPorts(items);if(ports.length){const cur=String($("serialPort").value||"").toUpperCase();if((!cur||!ports.includes(cur))&&document.activeElement!==$("serialList"))$("serialPort").value=ports[0];renderSerialPorts(items);}if(detect)await autoDetectEsp(false);else log(d)}catch(e){log(e)}}
 async function loadDevices(){try{const d=await api("/api/cloud/bindings");renderDevices(d.devices||[]);if(d.esp_printer_sync)log({message:d.esp_printer_sync.ok?"打印机列表已同步到 ESP":"打印机列表尚未同步到 ESP",esp_printer_sync:d.esp_printer_sync});else log(d);await refresh()}catch(e){log(e)}}
@@ -1867,6 +1890,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (Object.prototype.hasOwnProperty.call(body, "wifi_ssid")) next.wifi.ssid = String(body.wifi_ssid || "").trim();
       if (body.wifi_password) next.wifi.password = String(body.wifi_password);
+      if (Object.prototype.hasOwnProperty.call(body, "wifi_auth_mode")) next.wifi.auth_mode = String(body.wifi_auth_mode || "normal").toLowerCase() === "peap" ? "peap" : "normal";
+      if (Object.prototype.hasOwnProperty.call(body, "wifi_identity")) next.wifi.identity = String(body.wifi_identity || "").trim();
+      if (Object.prototype.hasOwnProperty.call(body, "wifi_username")) next.wifi.username = String(body.wifi_username || "").trim();
       if (Object.prototype.hasOwnProperty.call(body, "brightness")) next.display.brightness = normalizeBrightness(body.brightness);
       if (Object.prototype.hasOwnProperty.call(body, "layout")) next.display.layout = normalizeLayout(body.layout);
       if (Object.prototype.hasOwnProperty.call(body, "alias")) {
